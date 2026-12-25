@@ -49,22 +49,33 @@ enum UpdatePhase: Equatable {
     }
 }
 
-private struct GHReleaseDTO: Decodable {
-    struct AssetDTO: Decodable {
-        let name: String
-        let size: Int64
-        let browser_download_url: String
-        let digest: String?
-    }
-
+private struct LatestManifestDTO: Decodable {
     let tag_name: String
-    let name: String?
-    let body: String?
-    let html_url: String
+    let version: String
+    let title: String?
+    let notes: String?
     let published_at: String?
-    let draft: Bool?
-    let prerelease: Bool?
-    let assets: [AssetDTO]
+    let html_url: String?
+    let asset_name: String
+    let download_url: String
+    let size: Int64?
+    let sha256: String?
+}
+
+private final class RedirectCaptureDelegate: NSObject, URLSessionTaskDelegate {
+    var redirectedLocation: URL?
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        redirectedLocation = request.url
+        // Stop at the first redirect to `/releases/tag/<tag>` without downloading HTML body
+        completionHandler(nil)
+    }
 }
 
 private final class DownloadProgressBridge: NSObject, URLSessionDownloadDelegate {
@@ -113,7 +124,8 @@ private final class DownloadProgressBridge: NSObject, URLSessionDownloadDelegate
 final class UpdateManager: ObservableObject {
     static let githubOwner = "frochyzhang"
     static let githubRepo = "workdeck"
-    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/\(githubOwner)/\(githubRepo)/releases/latest")!
+    static let latestManifestURL = URL(string: "https://github.com/\(githubOwner)/\(githubRepo)/releases/latest/download/latest.json")!
+    static let latestReleaseWebURL = URL(string: "https://github.com/\(githubOwner)/\(githubRepo)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(githubOwner)/\(githubRepo)/releases")!
 
     @Published var phase: UpdatePhase = .idle
@@ -152,76 +164,27 @@ final class UpdateManager: ObservableObject {
         phase = .checking
         if userInitiated { showUpdateSheet = true }
 
-        var req = URLRequest(url: Self.latestReleaseAPI)
-        req.timeoutInterval = 15
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("WorkDeck/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            if let http = response as? HTTPURLResponse {
-                if http.statusCode == 404 {
-                    lastCheckedAt = Date()
-                    if userInitiated {
-                        phase = .upToDate(checkedAt: Date())
-                    } else {
-                        phase = .idle
-                    }
-                    return
-                }
-                guard (200...299).contains(http.statusCode) else {
-                    throw NSError(domain: "WorkDeckUpdater", code: http.statusCode, userInfo: [
-                        NSLocalizedDescriptionKey: "GitHub API 返回状态码 \(http.statusCode)"
-                    ])
-                }
+            // Tier 1: Fetch `latest.json` directly from GitHub Release CDN (zero API rate limit, never 403)
+            let info: GitHubReleaseInfo?
+            if let manifestInfo = try await fetchFromLatestManifest() {
+                info = manifestInfo
+            } else {
+                // Tier 2: Follow 302 redirect on `github.com/.../releases/latest` (also zero API rate limit)
+                info = try await fetchFromWebRedirect()
             }
 
-            let dto = try JSONDecoder().decode(GHReleaseDTO.self, from: data)
-            let remoteVersion = Self.normalizeVersion(dto.tag_name)
             lastCheckedAt = Date()
-
-            // Find the WorkDeck .zip asset
-            guard let zipAsset = dto.assets.first(where: {
-                let lower = $0.name.lowercased()
-                return lower.hasSuffix(".zip") && (lower.contains("workdeck") || lower.contains("macos"))
-            }) ?? dto.assets.first(where: { $0.name.lowercased().hasSuffix(".zip") }),
-                  let downloadURL = URL(string: zipAsset.browser_download_url),
-                  let htmlURL = URL(string: dto.html_url) else {
-                if Self.compareVersions(remoteVersion, currentVersion) == .orderedDescending {
-                    phase = .failed("发现新版本 \(dto.tag_name)，但该 Release 中未附带 .zip 安装包")
-                } else {
+            guard let info else {
+                if userInitiated {
                     phase = .upToDate(checkedAt: Date())
+                } else {
+                    phase = .idle
                 }
                 return
             }
 
-            // Extract SHA-256 from GitHub's asset `digest` ("sha256:...") or companion .sha256 asset
-            var expectedSHA: String?
-            if let digest = zipAsset.digest, digest.lowercased().hasPrefix("sha256:") {
-                expectedSHA = String(digest.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
-            let shaAssetURL = dto.assets.first(where: {
-                let lower = $0.name.lowercased()
-                return lower == "\(zipAsset.name.lowercased()).sha256" || lower == "sha256sums.txt"
-            }).flatMap { URL(string: $0.browser_download_url) }
-
-            let info = GitHubReleaseInfo(
-                tagName: dto.tag_name,
-                version: remoteVersion,
-                title: (dto.name?.isEmpty == false ? dto.name! : dto.tag_name),
-                body: (dto.body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                       ? dto.body!.trimmingCharacters(in: .whitespacesAndNewlines)
-                       : "本次发布未填写详细更新日志。"),
-                htmlURL: htmlURL,
-                publishedAt: Self.formatISODate(dto.published_at),
-                assetName: zipAsset.name,
-                downloadURL: downloadURL,
-                assetSize: zipAsset.size,
-                expectedSHA256: expectedSHA,
-                sha256AssetURL: shaAssetURL
-            )
-
-            if Self.compareVersions(remoteVersion, currentVersion) == .orderedDescending {
+            if Self.compareVersions(info.version, currentVersion) == .orderedDescending {
                 phase = .available(info)
             } else {
                 phase = .upToDate(checkedAt: Date())
@@ -233,6 +196,107 @@ final class UpdateManager: ObservableObject {
                 phase = .idle
             }
         }
+    }
+
+    private func fetchFromLatestManifest() async throws -> GitHubReleaseInfo? {
+        var req = URLRequest(url: Self.latestManifestURL)
+        req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("WorkDeck/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode == 404 {
+            return nil
+        }
+        guard (200...299).contains(http.statusCode) else {
+            return nil
+        }
+
+        let dto = try JSONDecoder().decode(LatestManifestDTO.self, from: data)
+        guard let downloadURL = URL(string: dto.download_url) else { return nil }
+        let htmlURL = dto.html_url.flatMap(URL.init(string:))
+            ?? URL(string: "https://github.com/\(Self.githubOwner)/\(Self.githubRepo)/releases/tag/\(dto.tag_name)")!
+        let shaURL = URL(string: "\(dto.download_url).sha256")
+        let normalizedVersion = Self.normalizeVersion(dto.version.isEmpty ? dto.tag_name : dto.version)
+
+        return GitHubReleaseInfo(
+            tagName: dto.tag_name,
+            version: normalizedVersion,
+            title: (dto.title?.isEmpty == false ? dto.title! : "WorkDeck \(dto.tag_name)"),
+            body: (dto.notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                   ? dto.notes!.trimmingCharacters(in: .whitespacesAndNewlines)
+                   : "本次发布未填写详细更新日志。"),
+            htmlURL: htmlURL,
+            publishedAt: Self.formatISODate(dto.published_at),
+            assetName: dto.asset_name,
+            downloadURL: downloadURL,
+            assetSize: dto.size ?? 0,
+            expectedSHA256: dto.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            sha256AssetURL: shaURL
+        )
+    }
+
+    private func fetchFromWebRedirect() async throws -> GitHubReleaseInfo? {
+        let delegate = RedirectCaptureDelegate()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: Self.latestReleaseWebURL)
+        req.httpMethod = "HEAD"
+        req.setValue("WorkDeck/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { return nil }
+
+        let targetURL = delegate.redirectedLocation ?? http.url
+        guard let path = targetURL?.path,
+              let range = path.range(of: "/releases/tag/") else {
+            if http.statusCode == 404 { return nil }
+            throw NSError(domain: "WorkDeckUpdater", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "无法解析最新版本标签 (HTTP \(http.statusCode))"
+            ])
+        }
+
+        let tag = String(path[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !tag.isEmpty else { return nil }
+
+        let version = Self.normalizeVersion(tag)
+        let assetName = "WorkDeck-\(version).zip"
+        let baseDownload = "https://github.com/\(Self.githubOwner)/\(Self.githubRepo)/releases/download/\(tag)"
+        guard let downloadURL = URL(string: "\(baseDownload)/\(assetName)"),
+              let htmlURL = URL(string: "https://github.com/\(Self.githubOwner)/\(Self.githubRepo)/releases/tag/\(tag)") else {
+            return nil
+        }
+
+        // Probe file size via HEAD (follows CDN redirect, zero API quota)
+        var assetSize: Int64 = 0
+        var headReq = URLRequest(url: downloadURL)
+        headReq.httpMethod = "HEAD"
+        headReq.timeoutInterval = 12
+        headReq.setValue("WorkDeck/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        if let (_, headResp) = try? await URLSession.shared.data(for: headReq),
+           let headHTTP = headResp as? HTTPURLResponse,
+           (200...299).contains(headHTTP.statusCode),
+           headHTTP.expectedContentLength > 0 {
+            assetSize = headHTTP.expectedContentLength
+        }
+
+        return GitHubReleaseInfo(
+            tagName: tag,
+            version: version,
+            title: "WorkDeck \(tag)",
+            body: "点击「在 GitHub 查看」可查阅本次发布完整更新说明。",
+            htmlURL: htmlURL,
+            publishedAt: "",
+            assetName: assetName,
+            downloadURL: downloadURL,
+            assetSize: assetSize,
+            expectedSHA256: nil,
+            sha256AssetURL: URL(string: "\(baseDownload)/\(assetName).sha256")
+        )
     }
 
     func cancelDownload() {
