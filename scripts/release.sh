@@ -7,14 +7,17 @@ REPO="frochyzhang/workdeck"
 usage() {
   cat <<EOF
 用法:
-  ./scripts/release.sh <版本号> [更新说明] [--publish]
+  ./scripts/release.sh <版本号> [更新说明] [--publish] [--install]
 
 示例:
-  # 仅本地打包 dist/WorkDeck-1.0.1.zip 和 .sha256
-  ./scripts/release.sh 1.0.1 "修复连接监控分页并合并云打印"
+  # 仅本地打包 dist/WorkDeck-1.1.4.zip、.sha256 和 latest.json（不覆盖本机已安装版本，便于测试应用内更新）
+  ./scripts/release.sh 1.1.4 "修复更新替换速度"
 
-  # 打包并直接通过 gh CLI 发布到 GitHub Releases (https://github.com/$REPO/releases)
-  ./scripts/release.sh 1.0.1 "修复连接监控分页并合并云打印" --publish
+  # 打包并发布到 GitHub Releases（不覆盖本机 /Applications/WorkDeck.app，方便直接点应用内检查更新体验升级）
+  ./scripts/release.sh 1.1.4 "修复更新替换速度" --publish
+
+  # 打包、发布并同时安装到本机 /Applications/WorkDeck.app
+  ./scripts/release.sh 1.1.4 "修复更新替换速度" --publish --install
 EOF
 }
 
@@ -27,10 +30,13 @@ VERSION="${1#v}"
 shift
 NOTES=""
 PUBLISH=false
+INSTALL=false
 
 for arg in "$@"; do
   if [[ "$arg" == "--publish" ]]; then
     PUBLISH=true
+  elif [[ "$arg" == "--install" ]]; then
+    INSTALL=true
   elif [[ -z "$NOTES" ]]; then
     NOTES="$arg"
   fi
@@ -43,8 +49,13 @@ fi
 echo "==> 1/4 更新 VERSION -> $VERSION"
 echo "$VERSION" > "$ROOT_DIR/VERSION"
 
-echo "==> 2/4 编译、签名并安装 WorkDeck.app"
-WORKDECK_VERSION="$VERSION" "$ROOT_DIR/scripts/bundle.sh" --install
+if [[ "$INSTALL" == true ]]; then
+  echo "==> 2/4 编译、签名并安装 WorkDeck.app"
+  WORKDECK_VERSION="$VERSION" "$ROOT_DIR/scripts/bundle.sh" --install
+else
+  echo "==> 2/4 编译并签名 dist/WorkDeck.app（不覆盖本机 /Applications/WorkDeck.app）"
+  WORKDECK_VERSION="$VERSION" "$ROOT_DIR/scripts/bundle.sh"
+fi
 
 ZIP_NAME="WorkDeck-${VERSION}.zip"
 ZIP_PATH="$ROOT_DIR/dist/$ZIP_NAME"

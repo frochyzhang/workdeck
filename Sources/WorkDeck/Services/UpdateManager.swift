@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CryptoKit
+import Darwin
 
 struct GitHubReleaseInfo: Identifiable, Equatable {
     var id: String { tagName }
@@ -24,7 +25,7 @@ enum UpdatePhase: Equatable {
     case available(GitHubReleaseInfo)
     case downloading(GitHubReleaseInfo, progress: Double, received: Int64, total: Int64)
     case verifying(GitHubReleaseInfo)
-    case installing(GitHubReleaseInfo)
+    case installing(GitHubReleaseInfo, step: String)
     case failed(String)
 
     var availableRelease: GitHubReleaseInfo? {
@@ -32,7 +33,7 @@ enum UpdatePhase: Equatable {
         case .available(let info),
              .downloading(let info, _, _, _),
              .verifying(let info),
-             .installing(let info):
+             .installing(let info, _):
             return info
         default:
             return nil
@@ -132,23 +133,22 @@ final class UpdateManager: ObservableObject {
     @Published var showUpdateSheet: Bool = false
     @Published var lastCheckedAt: Date?
 
+    let currentVersion: String
+    let currentBuild: String
+
     private var activeSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
     private var activeBridge: DownloadProgressBridge?
-
-    var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
-    }
-
-    var currentBuild: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
-    }
 
     var hasUpdateAvailable: Bool {
         phase.availableRelease != nil
     }
 
     init() {
+        // Capture running bundle version once at launch so on-disk updates don't skew version checks
+        self.currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        self.currentBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+
         // Silent background check shortly after launch
         Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
@@ -392,8 +392,8 @@ final class UpdateManager: ObservableObject {
                 }
             }
 
-            // 2. Extract using macOS `ditto -x -k` (preserves symlinks, permissions & signature)
-            phase = .installing(release)
+            // 2. Extract using macOS `ditto -x -k` (preserves symlinks, permissions & signature, ~40ms)
+            phase = .installing(release, step: "正在解压安装包...")
             let stagingDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("WorkDeckStaging_\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
@@ -402,8 +402,9 @@ final class UpdateManager: ObservableObject {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
                 proc.arguments = ["-x", "-k", zipURL.path, stagingDir.path]
-                proc.standardOutput = Pipe()
-                proc.standardError = Pipe()
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
                 try proc.run()
                 proc.waitUntilExit()
                 return proc.terminationStatus == 0
@@ -439,10 +440,15 @@ final class UpdateManager: ObservableObject {
                 return
             }
 
-            // 4. Gracefully disconnect all active sshuttle tunnels so macOS pf rules are restored cleanly!
-            tunnelManager.disconnectAllAndWait()
+            // 4. Gracefully disconnect active sshuttle tunnels so macOS pf rules are restored cleanly
+            if tunnelManager.activeOrConnectingCount > 0 {
+                phase = .installing(release, step: "正在安全断开活动隧道并清理防火墙规则...")
+                tunnelManager.disconnectAllAndWait()
+            }
 
-            // 5. Spawn detached shell script to swap .app atomically (with backup rollback) and relaunch
+            phase = .installing(release, step: "正在替换应用并重启...")
+
+            // 5. Spawn fully detached shell script to swap .app atomically (with backup rollback) and relaunch
             let currentPID = ProcessInfo.processInfo.processIdentifier
             let scriptURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("workdeck_apply_update_\(UUID().uuidString).sh")
@@ -450,7 +456,6 @@ final class UpdateManager: ObservableObject {
 
             let updaterScript = """
             #!/bin/sh
-            set -e
             PID=\(currentPID)
             TARGET=\(Self.shellQuote(targetAppPath))
             NEW_APP=\(Self.shellQuote(extractedApp.path))
@@ -458,10 +463,10 @@ final class UpdateManager: ObservableObject {
             STAGING=\(Self.shellQuote(stagingDir.path))
             SELF_SCRIPT=\(Self.shellQuote(scriptURL.path))
 
-            # Wait up to 10s for old WorkDeck to exit cleanly
+            # Wait briefly for old WorkDeck PID to exit (typically <50ms via exit(0))
             i=0
-            while /bin/kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
-                /bin/sleep 0.1
+            while /bin/kill -0 "$PID" 2>/dev/null && [ "$i" -lt 60 ]; do
+                /bin/sleep 0.05
                 i=$((i + 1))
             done
 
@@ -473,7 +478,7 @@ final class UpdateManager: ObservableObject {
             if /bin/mv "$NEW_APP" "$TARGET"; then
                 /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
                 /bin/rm -rf "$BACKUP" "$STAGING" "$SELF_SCRIPT"
-                /usr/bin/open "$TARGET"
+                /usr/bin/open -n "$TARGET"
             else
                 if [ -d "$BACKUP" ]; then
                     /bin/mv "$BACKUP" "$TARGET"
@@ -488,12 +493,19 @@ final class UpdateManager: ObservableObject {
 
             let launcher = Process()
             launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-            launcher.arguments = ["-c", "/usr/bin/nohup \(Self.shellQuote(scriptURL.path)) >/dev/null 2>&1 &"]
+            launcher.arguments = ["-c", "/usr/bin/nohup \(Self.shellQuote(scriptURL.path)) </dev/null >/dev/null 2>&1 &"]
+            launcher.standardInput = FileHandle.nullDevice
+            launcher.standardOutput = FileHandle.nullDevice
+            launcher.standardError = FileHandle.nullDevice
             try launcher.run()
             launcher.waitUntilExit()
 
-            // Quit current app so the updater script completes the swap & relaunch
-            NSApp.terminate(nil)
+            // Flush preferences and exit immediately (NSApp.terminate can be blocked by an open SwiftUI modal sheet)
+            UserDefaults.standard.synchronize()
+            showUpdateSheet = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                Darwin.exit(0)
+            }
         } catch {
             phase = .failed("安装更新失败：\(error.localizedDescription)")
         }

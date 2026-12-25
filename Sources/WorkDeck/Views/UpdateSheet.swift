@@ -95,12 +95,12 @@ struct UpdateSheet: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 26)
 
-            case .installing(let release):
+            case .installing(let release, let step):
                 VStack(spacing: 12) {
                     ProgressView()
-                    Text("正在解压并替换 v\(release.version)，即将自动重启...")
+                    Text("\(step) (v\(release.version))")
                         .font(.system(size: 13, weight: .medium))
-                    Text("重启前会自动断开 sshuttle 隧道并清理 pf 防火墙规则")
+                    Text("替换完成后将自动重启新版本")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
