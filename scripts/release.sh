@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="frochyzhang/workdeck"
+
+usage() {
+  cat <<EOF
+用法:
+  ./scripts/release.sh <版本号> [更新说明] [--publish]
+
+示例:
+  # 仅本地打包 dist/WorkDeck-1.0.1.zip 和 .sha256
+  ./scripts/release.sh 1.0.1 "修复连接监控分页并合并云打印"
+
+  # 打包并直接通过 gh CLI 发布到 GitHub Releases (https://github.com/$REPO/releases)
+  ./scripts/release.sh 1.0.1 "修复连接监控分页并合并云打印" --publish
+EOF
+}
+
+if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+VERSION="${1#v}"
+shift
+NOTES=""
+PUBLISH=false
+
+for arg in "$@"; do
+  if [[ "$arg" == "--publish" ]]; then
+    PUBLISH=true
+  elif [[ -z "$NOTES" ]]; then
+    NOTES="$arg"
+  fi
+done
+
+if [[ -z "$NOTES" ]]; then
+  NOTES="WorkDeck v${VERSION} 更新发布"
+fi
+
+echo "==> 1/4 更新 VERSION -> $VERSION"
+echo "$VERSION" > "$ROOT_DIR/VERSION"
+
+echo "==> 2/4 编译、签名并安装 WorkDeck.app"
+WORKDECK_VERSION="$VERSION" "$ROOT_DIR/scripts/bundle.sh" --install
+
+ZIP_NAME="WorkDeck-${VERSION}.zip"
+ZIP_PATH="$ROOT_DIR/dist/$ZIP_NAME"
+SHA_PATH="$ROOT_DIR/dist/${ZIP_NAME}.sha256"
+
+echo "==> 3/4 使用 ditto 打包 $ZIP_NAME 并生成 SHA-256"
+rm -f "$ZIP_PATH" "$SHA_PATH"
+ditto -c -k --keepParent "$ROOT_DIR/dist/WorkDeck.app" "$ZIP_PATH"
+(cd "$ROOT_DIR/dist" && shasum -a 256 "$ZIP_NAME" > "${ZIP_NAME}.sha256")
+
+echo "    安装包: $ZIP_PATH ($(du -h "$ZIP_PATH" | awk '{print $1}'))"
+echo "    SHA256: $(cat "$SHA_PATH")"
+
+if [[ "$PUBLISH" == true ]]; then
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "ERROR: 未找到 gh CLI，请先安装 brew install gh && gh auth login" >&2
+    exit 1
+  fi
+  echo "==> 4/4 发布 GitHub Release v${VERSION} 到 $REPO..."
+  gh release create "v${VERSION}" \
+    "$ZIP_PATH" "$SHA_PATH" \
+    --repo "$REPO" \
+    --title "WorkDeck v${VERSION}" \
+    --notes "$NOTES"
+  echo "✅ 已发布: https://github.com/$REPO/releases/tag/v${VERSION}"
+else
+  echo "==> 4/4 本地打包完成！如需发布到 GitHub Releases，可执行："
+  echo "    gh release create v${VERSION} \"$ZIP_PATH\" \"$SHA_PATH\" --repo $REPO --title \"WorkDeck v${VERSION}\" --notes \"$NOTES\""
+fi

@@ -1,0 +1,7 @@
+.build/
+dist/
+.DS_Store
+*.swp
+*.xcuserdata
+Resources/printtocloud/printtocloud-cli
+Resources/printtocloud/printtocloud-backend

@@ -1,0 +1,87 @@
+*PPD-Adobe: "4.3"
+*% PrintToCloud Virtual Cloud Printer PPD for macOS CUPS
+*FormatVersion: "4.3"
+*FileVersion: "1.0"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "PTC.PPD"
+*Manufacturer: "Ronsung"
+*Product: "(PrintToCloud)"
+*ModelName: "PrintToCloud Cloud Printer"
+*ShortNickName: "PrintToCloud"
+*NickName: "PrintToCloud Cloud Printer"
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*ColorDevice: True
+*DefaultColorSpace: RGB
+*FileSystem: False
+*Throughput: "60"
+*TTRasterizer: Type42
+*cupsVersion: 2.0
+*cupsManualCopies: False
+*cupsFilter2: "application/pdf application/pdf 0 -"
+*cupsFilter2: "application/vnd.cups-pdf application/pdf 0 -"
+
+*OpenUI *PageSize/Paper Size: PickOne
+*OrderDependency: 10 AnySetup *PageSize
+*DefaultPageSize: A4
+*PageSize A4/A4: "<</PageSize[595 842]/ImagingBBox null>>setpagedevice"
+*PageSize A3/A3: "<</PageSize[842 1191]/ImagingBBox null>>setpagedevice"
+*PageSize A5/A5: "<</PageSize[420 595]/ImagingBBox null>>setpagedevice"
+*PageSize B5/B5 (JIS): "<</PageSize[516 729]/ImagingBBox null>>setpagedevice"
+*PageSize B4/B4 (JIS): "<</PageSize[729 1032]/ImagingBBox null>>setpagedevice"
+*PageSize Letter/US Letter: "<</PageSize[612 792]/ImagingBBox null>>setpagedevice"
+*PageSize Legal/US Legal: "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageSize
+
+*OpenUI *PageRegion/Paper Size: PickOne
+*OrderDependency: 10 AnySetup *PageRegion
+*DefaultPageRegion: A4
+*PageRegion A4/A4: "<</PageSize[595 842]/ImagingBBox null>>setpagedevice"
+*PageRegion A3/A3: "<</PageSize[842 1191]/ImagingBBox null>>setpagedevice"
+*PageRegion A5/A5: "<</PageSize[420 595]/ImagingBBox null>>setpagedevice"
+*PageRegion B5/B5 (JIS): "<</PageSize[516 729]/ImagingBBox null>>setpagedevice"
+*PageRegion B4/B4 (JIS): "<</PageSize[729 1032]/ImagingBBox null>>setpagedevice"
+*PageRegion Letter/US Letter: "<</PageSize[612 792]/ImagingBBox null>>setpagedevice"
+*PageRegion Legal/US Legal: "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageRegion
+
+*DefaultImageableArea: A4
+*ImageableArea A4: "0 0 595 842"
+*ImageableArea A3: "0 0 842 1191"
+*ImageableArea A5: "0 0 420 595"
+*ImageableArea B5: "0 0 516 729"
+*ImageableArea B4: "0 0 729 1032"
+*ImageableArea Letter: "0 0 612 792"
+*ImageableArea Legal: "0 0 612 1008"
+
+*DefaultPaperDimension: A4
+*PaperDimension A4: "595 842"
+*PaperDimension A3: "842 1191"
+*PaperDimension A5: "420 595"
+*PaperDimension B5: "516 729"
+*PaperDimension B4: "729 1032"
+*PaperDimension Letter: "612 792"
+*PaperDimension Legal: "612 1008"
+
+*OpenUI *ColorModel/Color Mode: PickOne
+*OrderDependency: 10 AnySetup *ColorModel
+*DefaultColorModel: Gray
+*ColorModel Gray/黑白 (Mono): "<</cupsColorSpace 0/cupsColorOrder 0>>setpagedevice"
+*ColorModel RGB/彩色 (Color): "<</cupsColorSpace 1/cupsColorOrder 0>>setpagedevice"
+*CloseUI: *ColorModel
+
+*OpenUI *Duplex/Two-Sided: PickOne
+*OrderDependency: 10 AnySetup *Duplex
+*DefaultDuplex: None
+*Duplex None/单面 (Off): "<</Duplex false>>setpagedevice"
+*Duplex DuplexNoTumble/双面-长边翻页 (Long Edge): "<</Duplex true/Tumble false>>setpagedevice"
+*Duplex DuplexTumble/双面-短边翻页 (Short Edge): "<</Duplex true/Tumble true>>setpagedevice"
+*CloseUI: *Duplex
+
+*OpenUI *Resolution/Resolution: PickOne
+*OrderDependency: 10 AnySetup *Resolution
+*DefaultResolution: 600dpi
+*Resolution 600dpi/600 DPI: "<</HWResolution[600 600]>>setpagedevice"
+*Resolution 300dpi/300 DPI: "<</HWResolution[300 300]>>setpagedevice"
+*CloseUI: *Resolution
