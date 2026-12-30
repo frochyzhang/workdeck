@@ -7,6 +7,7 @@ struct MenuBarView: View {
     @ObservedObject var tunnelManager: TunnelManager
     @ObservedObject var dnsManager: DNSSwitcherManager
     @ObservedObject var printManager: CloudPrintManager
+    @ObservedObject var releaseManager: ReleaseManager
     @ObservedObject var updateManager: UpdateManager
     @ObservedObject var router: NavigationRouter
 
@@ -17,7 +18,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("WorkDeck")
                         .font(.system(size: 13.5, weight: .bold))
-                    Text(tunnelManager.activeCount > 0 ? "已建立 \(tunnelManager.activeCount) 条 sshuttle 隧道" : "网络隧道 · DNS · 云打印")
+                    Text(tunnelManager.activeCount > 0 ? "已建立 \(tunnelManager.activeCount) 条 sshuttle 隧道" : "隧道 · DNS · 云打印 · 发布")
                         .font(.system(size: 11))
                         .foregroundStyle(tunnelManager.activeCount > 0 ? AppTheme.connectedGreen : .secondary)
                 }
@@ -101,6 +102,40 @@ struct MenuBarView: View {
 
                 Button("队列") {
                     router.selection = .cloudPrint
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Divider()
+
+            // Quick Service Release Strip
+            HStack(spacing: 8) {
+                Image(systemName: "shippingbox.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.94))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("服务发布 · \(releaseManager.selectedEnvironment?.label ?? "SIT")")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(releaseManager.taskState.isRunning
+                         ? releaseManager.taskState.badgeText
+                         : (releaseManager.statusItems.isEmpty
+                            ? "一键构建 · 共享拉包 · 多机重启"
+                            : "运行中 \(releaseManager.runningCount) · 已停止 \(releaseManager.stoppedCount)"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(releaseManager.taskState.isRunning ? AppTheme.connectingAmber : .secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button("发布台") {
+                    router.selection = .serviceRelease
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: "main")
                 }

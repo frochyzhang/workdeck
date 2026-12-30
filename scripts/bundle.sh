@@ -67,6 +67,13 @@ if [[ -f "$PTC_RES/PrintToCloud.ppd" ]]; then
   cp "$PTC_RES/PrintToCloud.ppd" "$APP_BUNDLE/Contents/Resources/PrintToCloud.ppd"
 fi
 
+# Bundle jenkins-build CLI only when explicitly provided via JENKINS_BUILD_BIN or Resources/jenkins-build/
+JB_BIN="${JENKINS_BUILD_BIN:-$ROOT_DIR/Resources/jenkins-build/jenkins-build}"
+if [[ -x "$JB_BIN" ]]; then
+  cp "$JB_BIN" "$APP_BUNDLE/Contents/Resources/jenkins-build"
+  chmod +x "$APP_BUNDLE/Contents/Resources/jenkins-build"
+fi
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

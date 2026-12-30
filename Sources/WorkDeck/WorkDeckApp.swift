@@ -28,6 +28,7 @@ struct WorkDeckApp: App {
     @StateObject private var tunnelManager = TunnelManager()
     @StateObject private var dnsManager = DNSSwitcherManager()
     @StateObject private var printManager = CloudPrintManager()
+    @StateObject private var releaseManager = ReleaseManager()
     @StateObject private var updateManager = UpdateManager()
     @StateObject private var router = NavigationRouter()
 
@@ -38,6 +39,7 @@ struct WorkDeckApp: App {
                 tunnelManager: tunnelManager,
                 dnsManager: dnsManager,
                 printManager: printManager,
+                releaseManager: releaseManager,
                 updateManager: updateManager,
                 router: router
             )
@@ -69,6 +71,7 @@ struct WorkDeckApp: App {
                 tunnelManager: tunnelManager,
                 dnsManager: dnsManager,
                 printManager: printManager,
+                releaseManager: releaseManager,
                 updateManager: updateManager,
                 router: router
             )

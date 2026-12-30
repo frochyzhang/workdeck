@@ -4,6 +4,7 @@ enum SidebarSelection: Hashable {
     case activeConnections
     case dnsSwitcher
     case cloudPrint
+    case serviceRelease
     case profile(UUID)
 }
 
@@ -17,6 +18,7 @@ struct ContentView: View {
     @ObservedObject var tunnelManager: TunnelManager
     @ObservedObject var dnsManager: DNSSwitcherManager
     @ObservedObject var printManager: CloudPrintManager
+    @ObservedObject var releaseManager: ReleaseManager
     @ObservedObject var updateManager: UpdateManager
     @ObservedObject var router: NavigationRouter
 
@@ -55,6 +57,8 @@ struct ContentView: View {
                 DNSSwitcherView(dnsManager: dnsManager)
             case .cloudPrint:
                 CloudPrintView(vm: printManager)
+            case .serviceRelease:
+                ReleaseView(vm: releaseManager)
             case .profile(let selectedId):
                 if let idx = store.profiles.firstIndex(where: { $0.id == selectedId }) {
                     ProfileDetailView(
@@ -140,7 +144,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("WorkDeck")
                         .font(.system(size: 14.5, weight: .bold))
-                    Text(tunnelManager.activeCount > 0 ? "\(tunnelManager.activeCount) 条隧道运行中" : "网络隧道 · DNS · 云打印")
+                    Text(tunnelManager.activeCount > 0 ? "\(tunnelManager.activeCount) 条隧道运行中" : "隧道 · DNS · 云打印 · 发布")
                         .font(.system(size: 10.5))
                         .foregroundStyle(tunnelManager.activeCount > 0 ? AppTheme.connectedGreen : .secondary)
                 }
@@ -281,6 +285,43 @@ struct ContentView: View {
                     }
                     .padding(.vertical, 3)
                     .tag(SidebarSelection.cloudPrint)
+
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(red: 0.42, green: 0.30, blue: 0.94).opacity(0.15))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "shippingbox.fill")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.94))
+                        }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("服务发布")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(releaseManager.taskState.isRunning
+                                 ? releaseManager.taskState.badgeText
+                                 : "\(releaseManager.selectedEnvironment?.label ?? "SIT") · 一键发布与重启")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(releaseManager.taskState.isRunning ? AppTheme.connectingAmber : .secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if releaseManager.taskState.isRunning {
+                            ProgressView().controlSize(.small).scaleEffect(0.65)
+                        } else if let env = releaseManager.selectedEnvironment {
+                            Text(env.label)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color(red: 0.42, green: 0.30, blue: 0.94).opacity(0.14)))
+                                .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.94))
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .tag(SidebarSelection.serviceRelease)
                 }
 
                 Section("隧道配置") {
