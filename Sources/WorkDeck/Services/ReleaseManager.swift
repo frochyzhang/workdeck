@@ -37,6 +37,7 @@ struct ServiceStatusItem: Codable, Identifiable, Hashable {
     var module: String
     var service: String
     var version: String
+    var config_version: String?
     var status: String
     var instances: String
     var error: String?
@@ -46,6 +47,18 @@ struct ServiceStatusItem: Codable, Identifiable, Hashable {
     var isRunning: Bool { status == "RUNNING" }
     var isStopped: Bool { status == "STOPPED" }
     var isError: Bool { status == "ERROR" }
+
+    var effectiveMkVersion: String {
+        if let cfg = config_version, !cfg.isEmpty {
+            return cfg
+        }
+        return version
+    }
+
+    var hasVersionDrift: Bool {
+        guard isRunning, let cfg = config_version, !cfg.isEmpty, version != "-" else { return false }
+        return version != cfg
+    }
 
     var statusColor: Color {
         switch status {
@@ -207,6 +220,63 @@ struct SSHCheckReport: Codable, Equatable {
     let nodes: [SSHNodeCheckResult]
 }
 
+struct DeployedVersionEntry: Codable, Identifiable, Equatable {
+    let version: String
+    let size_bytes: Int64
+    let mod_time: String
+
+    var id: String { version }
+
+    var sizeMBText: String {
+        let mb = Double(size_bytes) / (1024.0 * 1024.0)
+        return String(format: "%.1f MB", mb)
+    }
+}
+
+struct DeployedVersionsReport: Codable, Equatable {
+    let host: String
+    let service: String
+    let binary_name: String
+    let config_version: String
+    let versions: [DeployedVersionEntry]
+}
+
+struct GitBranchInfo: Codable, Identifiable, Equatable {
+    let name: String
+    let `default`: Bool?
+    let commit_date: String?
+    let commit_title: String?
+
+    var id: String { name }
+}
+
+struct GitTagInfo: Codable, Identifiable, Equatable {
+    let name: String
+    let commit_date: String?
+    let message: String?
+
+    var id: String { name }
+}
+
+struct GitMRInfo: Codable, Identifiable, Equatable {
+    let iid: Int
+    let title: String
+    let source_branch: String
+    let target_branch: String
+
+    var id: Int { iid }
+}
+
+struct GitRefsReport: Codable, Equatable {
+    let module: String
+    let project: String
+    let branches: [GitBranchInfo]
+    let tags: [GitTagInfo]
+    let open_mrs: [GitMRInfo]?
+    let latest_tag: String?
+    let suggested_next_version: String?
+}
+
 private final class LockedLineBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = ""
@@ -318,6 +388,14 @@ final class ReleaseManager: ObservableObject {
     @Published var sshSetupFeedback: String?
     @Published var sshSetupError: String?
     @Published var sshKeyOverride: String = ""
+
+    // Live version & GitLab refs cache (branches, tags, open MRs, deployed binaries)
+    @Published var gitRefsCache: [String: GitRefsReport] = [:]
+    @Published var loadingGitRefsModules: Set<String> = []
+    @Published var gitRefsError: String?
+    @Published var deployedVersionsCache: [String: DeployedVersionsReport] = [:]
+    @Published var isLoadingDeployedVersions: Bool = false
+    @Published var deployedVersionsError: String?
 
     // Service remote log viewer state (independent of deploy console)
     @Published var activeLogTarget: ServiceLogTarget?
@@ -644,6 +722,7 @@ final class ReleaseManager: ObservableObject {
             sourceBranch: branchText,
             targetBranch: targetBranchText
         ))
+        Task { await fetchGitRefs(module: trimmed, type: .dependency) }
     }
 
     func addService(module: String) {
@@ -660,6 +739,7 @@ final class ReleaseManager: ObservableObject {
             sourceBranch: branchText,
             targetBranch: targetBranchText
         ))
+        Task { await fetchGitRefs(module: trimmed, type: .service) }
     }
 
     func addAllTopologyServices() {
@@ -1020,16 +1100,29 @@ final class ReleaseManager: ObservableObject {
         runStreaming(title: title, args: args, refreshModuleAfter: dryRun ? nil : refreshMod)
     }
 
-    func runRestart(moduleOverride: String? = nil, clusterOverride: String? = nil) {
+    func runRestart(
+        moduleOverride: String? = nil,
+        clusterOverride: String? = nil,
+        hostOverride: String? = nil,
+        mkServiceOverride: String? = nil,
+        versionOverride: String? = nil,
+        fetchFirst: Bool = false
+    ) {
         guard let env = selectedEnvironment else { return }
         var args = ["restart", "-c", configYamlPath, "-d", env.filePath]
         let cluster = clusterOverride ?? selectedCluster
+        let cleanVer = versionOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanHost = hostOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanMk = mkServiceOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title: String
 
         if let mod = moduleOverride {
             args += ["-svc", mod]
-            let cLabel = cluster.isEmpty ? env.label : "\(env.label)/\(cluster)"
-            title = "\(dryRun ? "[预演] " : "")重启 \(mod) (\(cLabel))"
+            let targetLabel = !cleanMk.isEmpty ? cleanMk : mod
+            let scopeLabel = !cleanHost.isEmpty ? cleanHost : (cluster.isEmpty ? env.label : "\(env.label)/\(cluster)")
+            let verSuffix = !cleanVer.isEmpty ? "@\(cleanVer)" : ""
+            let actionLabel = !cleanVer.isEmpty ? "切版本并重启" : "重启"
+            title = "\(dryRun ? "[预演] " : "")\(actionLabel) \(targetLabel)\(verSuffix) (\(scopeLabel))"
         } else if mode == .single {
             let svc = selectedModule.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !svc.isEmpty else {
@@ -1052,10 +1145,22 @@ final class ReleaseManager: ObservableObject {
             }
         }
 
-        if !cluster.isEmpty { args += ["-cluster", cluster] }
+        if !cleanVer.isEmpty {
+            args += ["-ver", cleanVer]
+            if fetchFirst {
+                args.append("-fetch")
+            }
+        }
+        if !cleanHost.isEmpty {
+            args += ["-host", cleanHost]
+        } else if !cluster.isEmpty {
+            args += ["-cluster", cluster]
+        }
+        if !cleanMk.isEmpty {
+            args += ["-mk", cleanMk]
+        }
         if dryRun { args.append("-dry-run") }
-        let refreshMod = moduleOverride ?? (mode == .single ? selectedModule : "")
-        runStreaming(title: title, args: args, refreshModuleAfter: dryRun ? nil : refreshMod)
+        runStreaming(title: title, args: args, refreshModuleAfter: dryRun ? nil : "")
     }
 
     func cancelCurrentTask() {
@@ -1258,6 +1363,86 @@ final class ReleaseManager: ObservableObject {
         let sanitized = stem.lowercased().replacingOccurrences(of: "[^a-z0-9_-]", with: "", options: .regularExpression)
         let finalID = sanitized.isEmpty ? "custom" : sanitized
         return "deploy-\(finalID).yaml"
+    }
+
+    // MARK: - Live Deployed Versions & GitLab Refs (Branches / Tags / MRs)
+
+    func deployedVersionsKey(for item: ServiceStatusItem) -> String {
+        "\(item.host):\(item.service)"
+    }
+
+    func fetchDeployedVersions(for item: ServiceStatusItem) async {
+        guard let cli = cliPath, let env = selectedEnvironment else {
+            deployedVersionsError = "未找到 jenkins-build 或环境配置"
+            return
+        }
+        isLoadingDeployedVersions = true
+        deployedVersionsError = nil
+        defer { isLoadingDeployedVersions = false }
+
+        let args = [
+            "versions",
+            "-d", env.filePath,
+            "-host", item.host,
+            "-svc", item.module,
+            "-mk", item.service,
+            "-json"
+        ]
+        let result = await runCapture(cli: cli, args: args, workDir: workspaceDir)
+        guard result.exitCode == 0, let data = result.stdout.data(using: .utf8) else {
+            deployedVersionsError = result.stderr.isEmpty ? "拉取节点已有版本失败" : result.stderr
+            return
+        }
+        do {
+            let decoded = try JSONDecoder().decode(DeployedVersionsReport.self, from: data)
+            deployedVersionsCache[deployedVersionsKey(for: item)] = decoded
+        } catch {
+            deployedVersionsError = "解析版本列表失败: \(error.localizedDescription)"
+        }
+    }
+
+    func fetchGitRefs(module: String, type: ReleasePlanItemType = .service, force: Bool = false) async {
+        let trimmed = module.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !force, gitRefsCache[trimmed] != nil { return }
+        if loadingGitRefsModules.contains(trimmed) { return }
+        guard let cli = cliPath, hasConfigYaml else { return }
+
+        loadingGitRefsModules.insert(trimmed)
+        gitRefsError = nil
+        defer { loadingGitRefsModules.remove(trimmed) }
+
+        let args = [
+            "git-refs",
+            "-c", configYamlPath,
+            "-svc", trimmed,
+            "-type", type.rawValue,
+            "-json"
+        ]
+        let result = await runCapture(cli: cli, args: args, workDir: workspaceDir)
+        guard result.exitCode == 0, let data = result.stdout.data(using: .utf8) else {
+            gitRefsError = result.stderr.isEmpty ? "拉取 \(trimmed) 分支/Tag 失败" : result.stderr
+            return
+        }
+        do {
+            let decoded = try JSONDecoder().decode(GitRefsReport.self, from: data)
+            gitRefsCache[trimmed] = decoded
+        } catch {
+            gitRefsError = "解析 \(trimmed) Git 信息失败: \(error.localizedDescription)"
+        }
+    }
+
+    func refsForDefaults() -> GitRefsReport? {
+        if !selectedModule.isEmpty, let r = gitRefsCache[selectedModule] {
+            return r
+        }
+        if let firstSvc = planItems.first(where: { $0.type == .service }), let r = gitRefsCache[firstSvc.module] {
+            return r
+        }
+        if let first = planItems.first, let r = gitRefsCache[first.module] {
+            return r
+        }
+        return gitRefsCache.values.first
     }
 
     // MARK: - SSH Passwordless Setup

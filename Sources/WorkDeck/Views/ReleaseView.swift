@@ -35,6 +35,7 @@ struct ReleaseView: View {
     @State private var customDepModule: String = ""
     @State private var expandedDepEditorIDs: Set<UUID> = []
     @State private var overrideDepDrafts: [UUID: String] = [:]
+    @State private var restartTargetItem: ServiceStatusItem?
 
     private var filteredStatus: [ServiceStatusItem] {
         var items = vm.statusItems
@@ -105,6 +106,11 @@ struct ReleaseView: View {
             vm.stopServiceLogStream()
         }) { target in
             ServiceLogSheet(vm: vm, target: target)
+        }
+        .sheet(item: $restartTargetItem) { item in
+            RestartServiceSheet(vm: vm, item: item) {
+                activeTab = .console
+            }
         }
         .alert("确认执行一键发布？", isPresented: $showConfirmRelease) {
             Button("取消", role: .cancel) {}
@@ -400,47 +406,114 @@ struct ReleaseView: View {
     }
 
     private var singleServiceForm: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("服务模块")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Picker("", selection: $vm.selectedModule) {
-                    ForEach(vm.availableModules, id: \.self) { mod in
-                        Text(mod).tag(mod)
+        let refs = vm.gitRefsCache[vm.selectedModule]
+        let isLoadingRefs = vm.loadingGitRefsModules.contains(vm.selectedModule)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("服务模块")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $vm.selectedModule) {
+                        ForEach(vm.availableModules, id: \.self) { mod in
+                            Text(mod).tag(mod)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(minWidth: 195)
+                    .onChange(of: vm.selectedModule) { _, newMod in
+                        Task { await vm.fetchGitRefs(module: newMod, type: .service) }
                     }
                 }
-                .labelsHidden()
-                .frame(minWidth: 200)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text("分支 (Branch)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        if isLoadingRefs {
+                            ProgressView().controlSize(.mini).scaleEffect(0.6)
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        TextField("main", text: $vm.branchText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        branchPickerMenu(
+                            refs: refs,
+                            isLoading: isLoadingRefs,
+                            onSelect: { vm.branchText = $0 },
+                            onRefresh: { Task { await vm.fetchGitRefs(module: vm.selectedModule, type: .service, force: true) } }
+                        )
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("版本号 (Tag)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        TextField("v1.2.0-beta.2", text: $vm.versionText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 136)
+                        tagPickerMenu(
+                            refs: refs,
+                            isLoading: isLoadingRefs,
+                            onSelect: { vm.versionText = $0 },
+                            onRefresh: { Task { await vm.fetchGitRefs(module: vm.selectedModule, type: .service, force: true) } }
+                        )
+                        if let nextVer = refs?.suggested_next_version, !nextVer.isEmpty {
+                            Button("+1") {
+                                vm.versionText = nextVer
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("基于最新 Tag (\(refs?.latest_tag ?? "")) 自动递增为 \(nextVer)")
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("MR 编号(可选)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        TextField("留空跳过", text: $vm.mrNumberText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 74)
+                        if let mrs = refs?.open_mrs, !mrs.isEmpty {
+                            mrPickerMenu(mrs: mrs) { mr in
+                                vm.mrNumberText = "\(mr.iid)"
+                                vm.branchText = mr.target_branch
+                            }
+                        }
+                    }
+                }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("分支 (Branch)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                TextField("main", text: $vm.branchText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
+            if let refs, let latest = refs.latest_tag, !latest.isEmpty {
+                HStack(spacing: 10) {
+                    Text("GitLab 最新 Tag: \(latest)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text("分支: \(refs.branches.count) 个")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    if let mrs = refs.open_mrs, !mrs.isEmpty {
+                        Text("待合并 MR: \(mrs.count) 个")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color(red: 0.08, green: 0.54, blue: 0.78))
+                    }
+                    Spacer()
+                }
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("版本号 (Tag)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                TextField("v1.2.0-beta.2", text: $vm.versionText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(width: 150)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("MR 编号(可选)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                TextField("留空跳过", text: $vm.mrNumberText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12, design: .monospaced))
-                    .frame(width: 82)
+        }
+        .onAppear {
+            if !vm.selectedModule.isEmpty {
+                Task { await vm.fetchGitRefs(module: vm.selectedModule, type: .service) }
             }
         }
     }
@@ -448,27 +521,73 @@ struct ReleaseView: View {
     // MARK: - Visual Orchestrator (Dependencies + Services)
 
     private var visualOrchestratorSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let defaultRefs = vm.refsForDefaults()
+        let defaultRefModule = !vm.selectedModule.isEmpty
+            ? vm.selectedModule
+            : (vm.planItems.first?.module ?? vm.availableModules.first ?? "")
+        let isLoadingDefaultRefs = vm.loadingGitRefsModules.contains(defaultRefModule)
+
+        return VStack(alignment: .leading, spacing: 12) {
             // Defaults & Import/Export Bar
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("默认:")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                TextField("版本号", text: $vm.versionText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .frame(width: 126)
-                TextField("源分支", text: $vm.branchText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .frame(width: 135)
+
+                HStack(spacing: 3) {
+                    TextField("版本号", text: $vm.versionText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 116)
+                    tagPickerMenu(
+                        refs: defaultRefs,
+                        isLoading: isLoadingDefaultRefs,
+                        onSelect: { vm.versionText = $0 },
+                        onRefresh: {
+                            if !defaultRefModule.isEmpty {
+                                Task { await vm.fetchGitRefs(module: defaultRefModule, type: .service, force: true) }
+                            }
+                        }
+                    )
+                }
+
+                HStack(spacing: 3) {
+                    TextField("源分支", text: $vm.branchText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 122)
+                    branchPickerMenu(
+                        refs: defaultRefs,
+                        isLoading: isLoadingDefaultRefs,
+                        onSelect: { vm.branchText = $0 },
+                        onRefresh: {
+                            if !defaultRefModule.isEmpty {
+                                Task { await vm.fetchGitRefs(module: defaultRefModule, type: .service, force: true) }
+                            }
+                        }
+                    )
+                }
+
                 Image(systemName: "arrow.right")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
-                TextField("目标分支", text: $vm.targetBranchText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .frame(width: 120)
+
+                HStack(spacing: 3) {
+                    TextField("目标分支", text: $vm.targetBranchText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 110)
+                    branchPickerMenu(
+                        refs: defaultRefs,
+                        isLoading: isLoadingDefaultRefs,
+                        onSelect: { vm.targetBranchText = $0 },
+                        onRefresh: {
+                            if !defaultRefModule.isEmpty {
+                                Task { await vm.fetchGitRefs(module: defaultRefModule, type: .service, force: true) }
+                            }
+                        }
+                    )
+                }
 
                 Button("同步到全部") {
                     vm.applyDefaultsToPlan()
@@ -682,30 +801,66 @@ struct ReleaseView: View {
                 .font(.system(size: 11.5, design: .monospaced))
                 .frame(minWidth: 220)
 
-            TextField("版本", text: $vm.planItems[idx].version)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11.5, design: .monospaced))
-                .frame(width: 120)
+            let rowRefs = vm.gitRefsCache[item.module]
+            let rowLoading = vm.loadingGitRefsModules.contains(item.module)
 
-            TextField("源分支", text: $vm.planItems[idx].sourceBranch)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11, design: .monospaced))
-                .frame(width: 115)
+            HStack(spacing: 3) {
+                TextField("版本", text: $vm.planItems[idx].version)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .frame(width: 110)
+                tagPickerMenu(
+                    refs: rowRefs,
+                    isLoading: rowLoading,
+                    onSelect: { vm.planItems[idx].version = $0 },
+                    onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .dependency, force: true) } }
+                )
+            }
+
+            HStack(spacing: 3) {
+                TextField("源分支", text: $vm.planItems[idx].sourceBranch)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 104)
+                branchPickerMenu(
+                    refs: rowRefs,
+                    isLoading: rowLoading,
+                    onSelect: { vm.planItems[idx].sourceBranch = $0 },
+                    onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .dependency, force: true) } }
+                )
+            }
 
             Image(systemName: "arrow.right")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
 
-            TextField("目标分支", text: $vm.planItems[idx].targetBranch)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11, design: .monospaced))
-                .frame(width: 100)
+            HStack(spacing: 3) {
+                TextField("目标分支", text: $vm.planItems[idx].targetBranch)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 94)
+                branchPickerMenu(
+                    refs: rowRefs,
+                    isLoading: rowLoading,
+                    onSelect: { vm.planItems[idx].targetBranch = $0 },
+                    onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .dependency, force: true) } }
+                )
+            }
 
-            TextField("MR", text: $vm.planItems[idx].mrNumber)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11, design: .monospaced))
-                .frame(width: 52)
-                .help("MR 编号（可选，留空跳过合并）")
+            HStack(spacing: 3) {
+                TextField("MR", text: $vm.planItems[idx].mrNumber)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 48)
+                    .help("MR 编号（可选，留空跳过合并）")
+                if let mrs = rowRefs?.open_mrs, !mrs.isEmpty {
+                    mrPickerMenu(mrs: mrs) { mr in
+                        vm.planItems[idx].mrNumber = "\(mr.iid)"
+                        vm.planItems[idx].sourceBranch = mr.source_branch
+                        vm.planItems[idx].targetBranch = mr.target_branch
+                    }
+                }
+            }
 
             Button {
                 vm.removePlanItem(id: item.id)
@@ -716,12 +871,17 @@ struct ReleaseView: View {
             .buttonStyle(.plain)
         }
         .opacity(item.enabled ? 1.0 : 0.45)
+        .onAppear {
+            Task { await vm.fetchGitRefs(module: item.module, type: .dependency) }
+        }
     }
 
     private func planServiceRow(index idx: Int) -> some View {
         let item = vm.planItems[idx]
         let effectiveDeps = vm.effectiveDependencies(for: item)
         let isExpanded = expandedDepEditorIDs.contains(item.id)
+        let rowRefs = vm.gitRefsCache[item.module]
+        let rowLoading = vm.loadingGitRefsModules.contains(item.module)
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -731,33 +891,66 @@ struct ReleaseView: View {
 
                 Text(item.module)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .frame(minWidth: 185, alignment: .leading)
+                    .frame(minWidth: 175, alignment: .leading)
                     .lineLimit(1)
 
-                TextField("版本", text: $vm.planItems[idx].version)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .frame(width: 120)
+                HStack(spacing: 3) {
+                    TextField("版本", text: $vm.planItems[idx].version)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .frame(width: 110)
+                    tagPickerMenu(
+                        refs: rowRefs,
+                        isLoading: rowLoading,
+                        onSelect: { vm.planItems[idx].version = $0 },
+                        onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .service, force: true) } }
+                    )
+                }
 
-                TextField("源分支", text: $vm.planItems[idx].sourceBranch)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 115)
+                HStack(spacing: 3) {
+                    TextField("源分支", text: $vm.planItems[idx].sourceBranch)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 104)
+                    branchPickerMenu(
+                        refs: rowRefs,
+                        isLoading: rowLoading,
+                        onSelect: { vm.planItems[idx].sourceBranch = $0 },
+                        onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .service, force: true) } }
+                    )
+                }
 
                 Image(systemName: "arrow.right")
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
 
-                TextField("目标分支", text: $vm.planItems[idx].targetBranch)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 100)
+                HStack(spacing: 3) {
+                    TextField("目标分支", text: $vm.planItems[idx].targetBranch)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 94)
+                    branchPickerMenu(
+                        refs: rowRefs,
+                        isLoading: rowLoading,
+                        onSelect: { vm.planItems[idx].targetBranch = $0 },
+                        onRefresh: { Task { await vm.fetchGitRefs(module: item.module, type: .service, force: true) } }
+                    )
+                }
 
-                TextField("MR", text: $vm.planItems[idx].mrNumber)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 52)
-                    .help("MR 编号（可选）")
+                HStack(spacing: 3) {
+                    TextField("MR", text: $vm.planItems[idx].mrNumber)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(width: 48)
+                        .help("MR 编号（可选）")
+                    if let mrs = rowRefs?.open_mrs, !mrs.isEmpty {
+                        mrPickerMenu(mrs: mrs) { mr in
+                            vm.planItems[idx].mrNumber = "\(mr.iid)"
+                            vm.planItems[idx].sourceBranch = mr.source_branch
+                            vm.planItems[idx].targetBranch = mr.target_branch
+                        }
+                    }
+                }
 
                 Spacer()
 
@@ -858,6 +1051,108 @@ struct ReleaseView: View {
         .padding(.horizontal, 6)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor).opacity(0.75)))
         .opacity(item.enabled ? 1.0 : 0.45)
+        .onAppear {
+            Task { await vm.fetchGitRefs(module: item.module, type: .service) }
+        }
+    }
+
+    // MARK: - Live GitLab Branch / Tag / MR Dropdown Menus
+
+    private func branchPickerMenu(
+        refs: GitRefsReport?,
+        isLoading: Bool,
+        onSelect: @escaping (String) -> Void,
+        onRefresh: @escaping () -> Void
+    ) -> some View {
+        Menu {
+            if let branches = refs?.branches, !branches.isEmpty {
+                ForEach(branches) { b in
+                    Button {
+                        onSelect(b.name)
+                    } label: {
+                        let suffix = (b.default == true ? " [默认]" : "") + (b.commit_date.map { "  \($0)" } ?? "")
+                        Text("\(b.name)\(suffix)")
+                    }
+                }
+                Divider()
+            } else {
+                Text(isLoading ? "正在从 GitLab 拉取分支..." : "暂无分支数据，点击下方刷新")
+            }
+            Button {
+                onRefresh()
+            } label: {
+                Label("刷新 GitLab 分支", systemImage: "arrow.clockwise")
+            }
+        } label: {
+            Image(systemName: "chevron.down.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("从 GitLab 仓库选择分支")
+    }
+
+    private func tagPickerMenu(
+        refs: GitRefsReport?,
+        isLoading: Bool,
+        onSelect: @escaping (String) -> Void,
+        onRefresh: @escaping () -> Void
+    ) -> some View {
+        Menu {
+            if let nextVer = refs?.suggested_next_version, !nextVer.isEmpty {
+                Button {
+                    onSelect(nextVer)
+                } label: {
+                    Label("建议下一版: \(nextVer)", systemImage: "plus.circle.fill")
+                }
+                Divider()
+            }
+            if let tags = refs?.tags, !tags.isEmpty {
+                ForEach(tags) { t in
+                    Button {
+                        onSelect(t.name)
+                    } label: {
+                        let suffix = t.commit_date.map { "  \($0)" } ?? ""
+                        Text("\(t.name)\(suffix)")
+                    }
+                }
+                Divider()
+            } else {
+                Text(isLoading ? "正在从 GitLab 拉取 Tag..." : "暂无 Tag 数据，点击下方刷新")
+            }
+            Button {
+                onRefresh()
+            } label: {
+                Label("刷新 GitLab Tags", systemImage: "arrow.clockwise")
+            }
+        } label: {
+            Image(systemName: "chevron.down.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("从 GitLab 选择已有 Tag 或建议下一版本号")
+    }
+
+    private func mrPickerMenu(mrs: [GitMRInfo], onSelect: @escaping (GitMRInfo) -> Void) -> some View {
+        Menu {
+            ForEach(mrs) { mr in
+                Button {
+                    onSelect(mr)
+                } label: {
+                    Text("!\(mr.iid) \(mr.title) (\(mr.source_branch) → \(mr.target_branch))")
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.triangle.merge")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(red: 0.08, green: 0.54, blue: 0.78))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("选择待合并的 GitLab MR（自动填充编号与分支）")
     }
 
     private func shortDepLabel(_ dep: String) -> String {
@@ -1134,11 +1429,20 @@ struct ReleaseView: View {
             }
             .frame(minWidth: 180, maxWidth: .infinity, alignment: .leading)
 
-            Text(item.version)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(width: 122, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.version)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(item.hasVersionDrift ? AppTheme.connectingAmber : .secondary)
+                    .lineLimit(1)
+                if item.hasVersionDrift {
+                    Text("mk: \(item.effectiveMkVersion)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(AppTheme.connectingAmber)
+                        .lineLimit(1)
+                        .help("运行版本 (\(item.version)) 与 .mk 配置的 SVC_VERSION (\(item.effectiveMkVersion)) 不一致")
+                }
+            }
+            .frame(width: 122, alignment: .leading)
 
             HStack(spacing: 5) {
                 Circle()
@@ -1169,7 +1473,7 @@ struct ReleaseView: View {
                 .controlSize(.mini)
 
                 Button("重启") {
-                    vm.runRestart(moduleOverride: item.module, clusterOverride: item.cluster == "-" ? "" : item.cluster)
+                    restartTargetItem = item
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
@@ -2656,6 +2960,305 @@ private struct SSHSetupSheet: View {
             return ("不可达", "wifi.exclamationmark", AppTheme.errorRed)
         default:
             return ("失败", "xmark.circle.fill", AppTheme.errorRed)
+        }
+    }
+}
+
+// MARK: - Restart / Switch SVC_VERSION Sheet
+
+private enum RestartScopeOption: String, CaseIterable, Identifiable {
+    case singleInstance = "仅当前实例"
+    case cluster = "当前集群"
+    case allHosts = "全部节点"
+    var id: String { rawValue }
+}
+
+private struct RestartServiceSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: ReleaseManager
+    let item: ServiceStatusItem
+    let onStarted: () -> Void
+
+    @State private var updateVersion: Bool = false
+    @State private var targetVersion: String = ""
+    @State private var fetchFirst: Bool = false
+    @State private var scope: RestartScopeOption = .singleInstance
+
+    private var trimmedVersion: String {
+        targetVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(red: 0.42, green: 0.30, blue: 0.94).opacity(0.14))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.94))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("重启 / 切换版本")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("\(item.service) · \(item.host) (\(item.cluster))")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+
+            // Current state summary
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("当前运行版本")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 110, alignment: .leading)
+                        Text(item.isRunning ? item.version : "未运行")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(item.hasVersionDrift ? AppTheme.connectingAmber : .primary)
+                    }
+                    HStack {
+                        Text(".mk 配置版本")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 110, alignment: .leading)
+                        Text(item.effectiveMkVersion)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    }
+                    if item.hasVersionDrift {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(AppTheme.connectingAmber)
+                            Text("运行中版本与 \(item.service).mk 不一致，直接重启将停掉旧进程并按 .mk 的 \(item.effectiveMkVersion) 拉起。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(AppTheme.connectingAmber)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // Version update & scope options
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("作用范围")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 82, alignment: .leading)
+                        Picker("范围", selection: $scope) {
+                            ForEach(RestartScopeOption.allCases) { opt in
+                                Text(opt.rawValue).tag(opt)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    Divider()
+
+                    Toggle("重启前同步修改 \(item.service).mk 中的 SVC_VERSION", isOn: $updateVersion)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 12, weight: .medium))
+
+                    // Live version list from node ~/apphome/lib/goapp/
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("节点已有版本 (/goapp/)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            if vm.isLoadingDeployedVersions {
+                                ProgressView().controlSize(.mini).scaleEffect(0.65)
+                            }
+                            Spacer()
+                            Button {
+                                Task { await vm.fetchDeployedVersions(for: item) }
+                            } label: {
+                                Label("刷新", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 10.5))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(vm.isLoadingDeployedVersions)
+                        }
+
+                        if let err = vm.deployedVersionsError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(AppTheme.errorRed)
+                        }
+
+                        let deployedList = vm.deployedVersionsCache[vm.deployedVersionsKey(for: item)]?.versions ?? []
+                        if deployedList.isEmpty && !vm.isLoadingDeployedVersions {
+                            Text("未检测到本地已有版本，可勾选下方「拉取二进制包」从 GitLab Tag 拉取")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        } else if !deployedList.isEmpty {
+                            ScrollView {
+                                VStack(spacing: 3) {
+                                    ForEach(Array(deployedList.enumerated()), id: \.element.id) { idx, entry in
+                                        let isSelected = trimmedVersion == entry.version
+                                        let isRunningVer = item.isRunning && item.version == entry.version
+                                        let isMkVer = item.effectiveMkVersion == entry.version
+
+                                        Button {
+                                            targetVersion = entry.version
+                                            updateVersion = (entry.version != item.effectiveMkVersion)
+                                            fetchFirst = false
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(isSelected ? Color(red: 0.42, green: 0.30, blue: 0.94) : .secondary)
+
+                                                Text(entry.version)
+                                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                                    .foregroundStyle(.primary)
+
+                                                if isRunningVer {
+                                                    Text("运行中")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Capsule().fill(AppTheme.connectedGreen.opacity(0.15)))
+                                                        .foregroundStyle(AppTheme.connectedGreen)
+                                                }
+                                                if isMkVer {
+                                                    Text(".mk当前")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Capsule().fill(Color(red: 0.42, green: 0.30, blue: 0.94).opacity(0.14)))
+                                                        .foregroundStyle(Color(red: 0.42, green: 0.30, blue: 0.94))
+                                                }
+                                                if idx == 0 {
+                                                    Text("最新")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Capsule().fill(Color(red: 0.08, green: 0.54, blue: 0.78).opacity(0.14)))
+                                                        .foregroundStyle(Color(red: 0.08, green: 0.54, blue: 0.78))
+                                                }
+
+                                                Spacer()
+
+                                                Text(entry.sizeMBText)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                Text(entry.mod_time)
+                                                    .font(.system(size: 10, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .background(RoundedRectangle(cornerRadius: 6).fill(isSelected
+                                                ? Color(red: 0.42, green: 0.30, blue: 0.94).opacity(0.10)
+                                                : Color.primary.opacity(0.03)))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 130)
+                        }
+                    }
+
+                    if updateVersion {
+                        HStack(spacing: 8) {
+                            Text("目标版本")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 60, alignment: .leading)
+                            TextField("可点选上方版本或手动输入", text: $targetVersion)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                            let gitTags = vm.gitRefsCache[item.module]?.tags ?? []
+                            Menu {
+                                if gitTags.isEmpty {
+                                    Text(vm.loadingGitRefsModules.contains(item.module) ? "正在拉取 GitLab Tags..." : "暂无 GitLab Tags")
+                                } else {
+                                    ForEach(gitTags) { t in
+                                        Button {
+                                            targetVersion = t.name
+                                            fetchFirst = true
+                                        } label: {
+                                            let suffix = t.commit_date.map { "  \($0)" } ?? ""
+                                            Text("\(t.name)\(suffix)")
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    Task { await vm.fetchGitRefs(module: item.module, type: .service, force: true) }
+                                } label: {
+                                    Label("刷新 GitLab Tags", systemImage: "arrow.clockwise")
+                                }
+                            } label: {
+                                Label("GitLab Tags", systemImage: "tag")
+                                    .font(.system(size: 11))
+                            }
+                            .menuStyle(.borderedButton)
+                            .fixedSize()
+                        }
+
+                        Toggle("重启前先从制品下载机拉取该版本二进制包 (-fetch)", isOn: $fetchFirst)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(4)
+            }
+
+            HStack {
+                Text(updateVersion
+                    ? "将依次执行：停旧进程 → 更新 .mk 的 SVC_VERSION → 启动新版本"
+                    : "将依次执行：停旧进程 → 按 .mk 现有 SVC_VERSION 启动")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    let hostArg: String? = (scope == .singleInstance) ? item.host : nil
+                    let mkArg: String? = (scope == .singleInstance) ? item.service : nil
+                    let clusterArg: String = (scope == .allHosts) ? "" : (item.cluster == "-" ? "" : item.cluster)
+                    let verArg: String? = updateVersion ? trimmedVersion : nil
+
+                    vm.runRestart(
+                        moduleOverride: item.module,
+                        clusterOverride: clusterArg,
+                        hostOverride: hostArg,
+                        mkServiceOverride: mkArg,
+                        versionOverride: verArg,
+                        fetchFirst: updateVersion && fetchFirst
+                    )
+                    dismiss()
+                    onStarted()
+                } label: {
+                    Label(updateVersion ? "更新版本并重启" : "确认重启", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(updateVersion && trimmedVersion.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .onAppear {
+            targetVersion = item.effectiveMkVersion == "-" ? vm.versionText : item.effectiveMkVersion
+            Task {
+                await vm.fetchDeployedVersions(for: item)
+                await vm.fetchGitRefs(module: item.module, type: .service)
+            }
         }
     }
 }
