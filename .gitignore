@@ -5,3 +5,4 @@ dist/
 *.xcuserdata
 Resources/printtocloud/printtocloud-cli
 Resources/printtocloud/printtocloud-backend
+Resources/jenkins-build/jenkins-build
