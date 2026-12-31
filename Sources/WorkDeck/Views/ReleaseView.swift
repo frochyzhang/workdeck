@@ -92,6 +92,9 @@ struct ReleaseView: View {
         .sheet(isPresented: $vm.showSettingsSheet) {
             ReleaseSettingsSheet(vm: vm)
         }
+        .sheet(isPresented: $vm.showSSHSetupSheet) {
+            SSHSetupSheet(vm: vm)
+        }
         .sheet(isPresented: $vm.showYAMLPreviewSheet) {
             YAMLPreviewSheet(vm: vm)
         }
@@ -314,6 +317,24 @@ struct ReleaseView: View {
             }
             .buttonStyle(.bordered)
             .disabled(vm.isLoadingStatus)
+
+            Button {
+                vm.showSSHSetupSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "key.horizontal.fill")
+                        .font(.system(size: 12))
+                    Text("节点免密")
+                        .font(.system(size: 12, weight: .medium))
+                    if vm.errorCount > 0 {
+                        Circle()
+                            .fill(AppTheme.connectingAmber)
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .help("检测远程节点 SSH 免密状态并一次性输入密码批量写入公钥")
 
             Button {
                 vm.showSettingsSheet = true
@@ -1002,6 +1023,11 @@ struct ReleaseView: View {
                             .foregroundStyle(AppTheme.errorRed)
                             .textSelection(.enabled)
                         Spacer()
+                        Button("节点免密") {
+                            vm.showSSHSetupSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         Button("打开配置") {
                             vm.showSettingsSheet = true
                         }
@@ -1011,6 +1037,23 @@ struct ReleaseView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 8).fill(AppTheme.errorRed.opacity(0.08)))
+                } else if vm.errorCount > 0 {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.horizontal.fill")
+                            .foregroundStyle(AppTheme.connectingAmber)
+                        Text("有 \(vm.errorCount) 条节点状态探测失败，可能是尚未配置 SSH 公钥免密。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("一键配置免密...") {
+                            vm.showSSHSetupSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(AppTheme.connectingAmber.opacity(0.10)))
                 }
 
                 if vm.isLoadingStatus && vm.statusItems.isEmpty {
@@ -1925,6 +1968,16 @@ private struct ReleaseSettingsSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        vm.showSSHSetupSheet = true
+                    }
+                } label: {
+                    Label("节点免密...", systemImage: "key.horizontal.fill")
+                }
+                .buttonStyle(.bordered)
+
                 Button("完成") {
                     let trimmed = draftDir.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty && trimmed != vm.workspaceDir {
@@ -2185,6 +2238,424 @@ private struct ReleaseSettingsSheet: View {
             if let env = pendingDeleteEnv {
                 Text("将从当前目录删除 \((env.filePath as NSString).lastPathComponent)，此操作不可撤销。")
             }
+        }
+    }
+}
+
+// MARK: - SSH Passwordless Batch Setup Sheet
+
+private struct SSHSetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var vm: ReleaseManager
+
+    @State private var selectedHosts: Set<String> = []
+    @State private var oneTimePassword: String = ""
+    @State private var showPassword: Bool = false
+
+    private var nodes: [SSHNodeCheckResult] {
+        vm.sshReport?.nodes ?? []
+    }
+
+    private var readyCount: Int {
+        nodes.filter(\.isPasswordlessReady).count
+    }
+
+    private var pendingCount: Int {
+        nodes.filter { !$0.isPasswordlessReady }.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color(red: 0.12, green: 0.56, blue: 0.88).opacity(0.14))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "key.horizontal.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.12, green: 0.56, blue: 0.88))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("远程节点 SSH 免密配置")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("检测环境内所有节点免密状态，一次性输入密码批量写入本机公钥（兼容 ~/.ssh/config 跳板机）")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if !vm.environments.isEmpty {
+                    Picker("环境", selection: Binding(
+                        get: { vm.selectedEnvID },
+                        set: { newID in
+                            vm.switchEnvironment(newID)
+                            Task {
+                                await vm.checkSSHNodes()
+                                syncDefaultSelection()
+                            }
+                        }
+                    )) {
+                        ForEach(vm.environments) { env in
+                            Text(env.label).tag(env.id)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: CGFloat(max(vm.environments.count, 2) * 56))
+                }
+
+                Button {
+                    Task {
+                        await vm.checkSSHNodes()
+                        syncDefaultSelection()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if vm.isCheckingSSH {
+                            ProgressView().controlSize(.small).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("重新检测")
+                    }
+                    .font(.system(size: 12))
+                }
+                .buttonStyle(.bordered)
+                .disabled(vm.isCheckingSSH || vm.isRunningSSHSetup)
+
+                Button("完成") {
+                    oneTimePassword = ""
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if let okMsg = vm.sshSetupFeedback, !okMsg.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(AppTheme.connectedGreen)
+                    Text(okMsg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AppTheme.connectedGreen)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(AppTheme.connectedGreen.opacity(0.10)))
+            }
+
+            if let errMsg = vm.sshSetupError, !errMsg.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(AppTheme.errorRed)
+                    Text(errMsg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(AppTheme.errorRed)
+                        .textSelection(.enabled)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(AppTheme.errorRed.opacity(0.10)))
+            }
+
+            // Local SSH Key Card
+            GroupBox {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Label("本机公钥", systemImage: "doc.badge.gearshape.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            if let key = vm.sshReport?.key {
+                                Text(key.exists ? "已就绪" : "未生成 · 写入时将自动生成 ed25519")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill((key.exists ? AppTheme.connectedGreen : AppTheme.connectingAmber).opacity(0.14)))
+                                    .foregroundStyle(key.exists ? AppTheme.connectedGreen : AppTheme.connectingAmber)
+                            }
+                        }
+                        Text(vm.sshReport?.key.public_path ?? "~/.ssh/id_ed25519.pub")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+
+                    Spacer()
+
+                    if !vm.sshKeyOverride.isEmpty {
+                        Button("恢复默认") {
+                            vm.sshKeyOverride = ""
+                            Task {
+                                await vm.checkSSHNodes()
+                                syncDefaultSelection()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button("选择密钥...") {
+                        vm.pickSSHKeyFile()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isRunningSSHSetup)
+                }
+                .padding(4)
+            }
+
+            // Node Checklist
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("节点列表")
+                            .font(.system(size: 12.5, weight: .semibold))
+
+                        if !nodes.isEmpty {
+                            Text("共 \(nodes.count) 台 · 已免密 \(readyCount) · 待配置 \(pendingCount)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Button("全选未免密") {
+                            selectedHosts = Set(nodes.filter { !$0.isPasswordlessReady }.map(\.host))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(nodes.isEmpty || vm.isRunningSSHSetup)
+
+                        Button("全选") {
+                            selectedHosts = Set(nodes.map(\.host))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(nodes.isEmpty || vm.isRunningSSHSetup)
+
+                        Button("清空") {
+                            selectedHosts.removeAll()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(selectedHosts.isEmpty || vm.isRunningSSHSetup)
+                    }
+
+                    if vm.isCheckingSSH && nodes.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在并发检测当前环境所有节点的免密连通性...")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 150)
+                    } else if nodes.isEmpty {
+                        Text("当前环境未发现节点，请先在设置中导入 deploy-*.yaml")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 120)
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 4) {
+                                ForEach(nodes) { node in
+                                    sshNodeRow(node)
+                                }
+                            }
+                        }
+                        .frame(minHeight: 160, maxHeight: 240)
+                    }
+                }
+                .padding(4)
+            }
+
+            // One-Time Password & Batch Apply Bar
+            GroupBox {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Group {
+                            if showPassword {
+                                TextField("输入目标节点一次性 SSH 密码（不落盘、不记录日志）", text: $oneTimePassword)
+                            } else {
+                                SecureField("输入目标节点一次性 SSH 密码（不落盘、不记录日志）", text: $oneTimePassword)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .disabled(vm.isRunningSSHSetup)
+                        .onSubmit {
+                            triggerBatchInstall()
+                        }
+
+                        Button {
+                            showPassword.toggle()
+                        } label: {
+                            Image(systemName: showPassword ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                        }
+                        .buttonStyle(.bordered)
+                        .help(showPassword ? "隐藏密码" : "显示密码")
+
+                        Button {
+                            triggerBatchInstall()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if vm.isRunningSSHSetup {
+                                    ProgressView().controlSize(.small).scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: "key.fill")
+                                }
+                                Text(vm.isRunningSSHSetup
+                                    ? "正在写入公钥..."
+                                    : "批量写入公钥 (\(selectedHosts.count) 台)")
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(
+                            selectedHosts.isEmpty
+                            || oneTimePassword.isEmpty
+                            || vm.isRunningSSHSetup
+                            || vm.isCheckingSSH
+                        )
+                    }
+
+                    Text("安全说明：密码仅通过管道在内存中传给本机 ssh (SSH_ASKPASS) 写入 ~/.ssh/authorized_keys，不会写入任何配置文件或日志；已免密节点会自动跳过。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(4)
+            }
+        }
+        .padding(20)
+        .frame(width: 720)
+        .onAppear {
+            vm.sshSetupFeedback = nil
+            vm.sshSetupError = nil
+            Task {
+                await vm.checkSSHNodes()
+                syncDefaultSelection()
+            }
+        }
+        .onDisappear {
+            oneTimePassword = ""
+        }
+    }
+
+    private func triggerBatchInstall() {
+        guard !selectedHosts.isEmpty, !oneTimePassword.isEmpty, !vm.isRunningSSHSetup else { return }
+        let hosts = Array(selectedHosts)
+        let pwd = oneTimePassword
+        Task {
+            let allOK = await vm.runSSHSetup(hosts: hosts, password: pwd)
+            if allOK {
+                oneTimePassword = ""
+                syncDefaultSelection()
+            } else {
+                // Keep only failed hosts selected so user can retry with another password if needed.
+                selectedHosts = Set(nodes.filter { !$0.isPasswordlessReady }.map(\.host))
+            }
+        }
+    }
+
+    private func syncDefaultSelection() {
+        selectedHosts = Set(nodes.filter { !$0.isPasswordlessReady }.map(\.host))
+    }
+
+    private func sshNodeRow(_ node: SSHNodeCheckResult) -> some View {
+        let isSelected = selectedHosts.contains(node.host)
+        let badge = statusBadge(for: node.status)
+        let portSuffix = node.port != 22 ? ":\(node.port)" : ""
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 10) {
+                Toggle("", isOn: Binding(
+                    get: { isSelected },
+                    set: { checked in
+                        if checked {
+                            selectedHosts.insert(node.host)
+                        } else {
+                            selectedHosts.remove(node.host)
+                        }
+                    }
+                ))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .disabled(vm.isRunningSSHSetup)
+
+                Text("\(node.user)@\(node.host)\(portSuffix)")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .frame(width: 210, alignment: .leading)
+                    .lineLimit(1)
+
+                Text(node.roleSummary)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill((node.isArtifactHost
+                        ? Color(red: 0.42, green: 0.30, blue: 0.94)
+                        : Color(red: 0.08, green: 0.54, blue: 0.78)).opacity(0.14)))
+                    .foregroundStyle(node.isArtifactHost
+                        ? Color(red: 0.42, green: 0.30, blue: 0.94)
+                        : Color(red: 0.08, green: 0.54, blue: 0.78))
+                    .frame(width: 78, alignment: .leading)
+
+                Text(node.clusterSummary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+                    .lineLimit(1)
+
+                Text(node.service_count > 0 ? "\(node.service_count) 服务" : "-")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 56, alignment: .leading)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Image(systemName: badge.icon)
+                        .font(.system(size: 10.5))
+                    Text(node.message ?? badge.label)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(Capsule().fill(badge.color.opacity(0.14)))
+                .foregroundStyle(badge.color)
+            }
+
+            if let err = node.error, !err.isEmpty, !node.isPasswordlessReady {
+                Text(err)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(AppTheme.errorRed.opacity(0.9))
+                    .lineLimit(2)
+                    .padding(.leading, 28)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 7).fill(isSelected
+            ? Color(red: 0.12, green: 0.56, blue: 0.88).opacity(0.07)
+            : Color.primary.opacity(0.03)))
+    }
+
+    private func statusBadge(for status: String) -> (label: String, icon: String, color: Color) {
+        switch status {
+        case "OK", "ALREADY_OK":
+            return ("已免密", "checkmark.circle.fill", AppTheme.connectedGreen)
+        case "INSTALLED":
+            return ("已写入", "checkmark.seal.fill", AppTheme.connectedGreen)
+        case "AUTH_FAILED":
+            return ("未免密", "key.slash.fill", AppTheme.connectingAmber)
+        case "UNREACHABLE":
+            return ("不可达", "wifi.exclamationmark", AppTheme.errorRed)
+        default:
+            return ("失败", "xmark.circle.fill", AppTheme.errorRed)
         }
     }
 }

@@ -159,6 +159,54 @@ struct ServiceLogTarget: Identifiable, Hashable {
     var id: String { "\(host):\(service)" }
 }
 
+struct SSHKeyInfo: Codable, Equatable {
+    let private_path: String
+    let public_path: String
+    let exists: Bool
+    let public_key: String?
+    let generated: Bool?
+}
+
+struct SSHNodeCheckResult: Codable, Identifiable, Equatable {
+    let host: String
+    let port: Int
+    let user: String
+    let key_file: String?
+    let roles: [String]?
+    let clusters: [String]?
+    let service_count: Int
+    let status: String // OK | AUTH_FAILED | UNREACHABLE | INSTALLED | ALREADY_OK | FAILED
+    let message: String?
+    let error: String?
+
+    var id: String { "\(user)@\(host):\(port)" }
+
+    var isPasswordlessReady: Bool {
+        status == "OK" || status == "INSTALLED" || status == "ALREADY_OK"
+    }
+
+    var isArtifactHost: Bool {
+        (roles ?? []).contains("artifact")
+    }
+
+    var roleSummary: String {
+        let r = roles ?? []
+        if r.contains("artifact") && r.contains("target") { return "制品+业务" }
+        if r.contains("artifact") { return "制品下载机" }
+        return "业务节点"
+    }
+
+    var clusterSummary: String {
+        let list = clusters ?? []
+        return list.isEmpty ? "-" : list.joined(separator: ", ")
+    }
+}
+
+struct SSHCheckReport: Codable, Equatable {
+    let key: SSHKeyInfo
+    let nodes: [SSHNodeCheckResult]
+}
+
 private final class LockedLineBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = ""
@@ -256,11 +304,20 @@ final class ReleaseManager: ObservableObject {
     @Published var currentCommandPreview: String = ""
     @Published var logLines: [String] = []
     @Published var showSettingsSheet: Bool = false
+    @Published var showSSHSetupSheet: Bool = false
     @Published var showYAMLPreviewSheet: Bool = false
     @Published var showExcelImportSheet: Bool = false
     @Published var isImportingExcel: Bool = false
     @Published var settingsFeedback: String?
     @Published var settingsError: String?
+
+    // SSH passwordless setup state
+    @Published var sshReport: SSHCheckReport?
+    @Published var isCheckingSSH: Bool = false
+    @Published var isRunningSSHSetup: Bool = false
+    @Published var sshSetupFeedback: String?
+    @Published var sshSetupError: String?
+    @Published var sshKeyOverride: String = ""
 
     // Service remote log viewer state (independent of deploy console)
     @Published var activeLogTarget: ServiceLogTarget?
@@ -1203,6 +1260,149 @@ final class ReleaseManager: ObservableObject {
         return "deploy-\(finalID).yaml"
     }
 
+    // MARK: - SSH Passwordless Setup
+
+    func pickSSHKeyFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地 SSH 私钥或公钥文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        let sshDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".ssh", isDirectory: true)
+        if FileManager.default.fileExists(atPath: sshDir.path) {
+            panel.directoryURL = sshDir
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            var path = url.path
+            if path.hasSuffix(".pub") {
+                path = String(path.dropLast(4))
+            }
+            sshKeyOverride = path
+            Task {
+                await checkSSHNodes()
+            }
+        }
+    }
+
+    func checkSSHNodes(env: ReleaseEnvironment? = nil) async {
+        guard let cli = cliPath, let targetEnv = env ?? selectedEnvironment else {
+            sshSetupError = cliPath == nil
+                ? "未找到 jenkins-build 可执行文件，请先在配置中上传 CLI"
+                : "未找到环境配置文件 (deploy-*.yaml)"
+            return
+        }
+        isCheckingSSH = true
+        sshSetupError = nil
+        sshSetupFeedback = nil
+        defer { isCheckingSSH = false }
+
+        var args = ["ssh-check", "-d", targetEnv.filePath, "-json"]
+        let customKey = sshKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customKey.isEmpty {
+            args += ["-key", customKey]
+        }
+
+        let result = await runCapture(cli: cli, args: args, workDir: workspaceDir)
+        guard result.exitCode == 0, let data = result.stdout.data(using: .utf8) else {
+            sshSetupError = result.stderr.isEmpty
+                ? "检测节点免密状态失败（请确认 CLI 已升级支持 ssh-check）"
+                : result.stderr
+            return
+        }
+        do {
+            let decoded = try JSONDecoder().decode(SSHCheckReport.self, from: data)
+            self.sshReport = decoded
+            self.sshSetupError = nil
+        } catch {
+            sshSetupError = "解析免密检测结果失败: \(error.localizedDescription)"
+        }
+    }
+
+    func runSSHSetup(hosts: [String], password: String, env: ReleaseEnvironment? = nil) async -> Bool {
+        guard let cli = cliPath, let targetEnv = env ?? selectedEnvironment else {
+            sshSetupError = "未找到 jenkins-build 或环境配置"
+            return false
+        }
+        let uniqueHosts = Array(Set(hosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+        guard !uniqueHosts.isEmpty else {
+            sshSetupError = "请先勾选至少一个需要写入公钥的节点"
+            return false
+        }
+        guard !password.isEmpty else {
+            sshSetupError = "请输入目标节点的一次性 SSH 密码"
+            return false
+        }
+
+        isRunningSSHSetup = true
+        sshSetupError = nil
+        sshSetupFeedback = nil
+        defer { isRunningSSHSetup = false }
+
+        var args = [
+            "ssh-setup",
+            "-d", targetEnv.filePath,
+            "-hosts", uniqueHosts.joined(separator: ","),
+            "-password-stdin",
+            "-json"
+        ]
+        let customKey = sshKeyOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !customKey.isEmpty {
+            args += ["-key", customKey]
+        }
+
+        let stdinPayload = (password + "\n").data(using: .utf8)
+        let result = await runCapture(cli: cli, args: args, workDir: workspaceDir, stdinData: stdinPayload)
+        guard result.exitCode == 0, let data = result.stdout.data(using: .utf8) else {
+            sshSetupError = result.stderr.isEmpty
+                ? "批量写入公钥失败 (exit \(result.exitCode))"
+                : result.stderr
+            return false
+        }
+
+        do {
+            let batchReport = try JSONDecoder().decode(SSHCheckReport.self, from: data)
+            // Merge updated results into existing report so unselected nodes keep their status.
+            if let existing = self.sshReport {
+                let updatedByID = Dictionary(uniqueKeysWithValues: batchReport.nodes.map { ($0.id, $0) })
+                let mergedNodes = existing.nodes.map { updatedByID[$0.id] ?? $0 }
+                let existingIDs = Set(existing.nodes.map(\.id))
+                let extraNodes = batchReport.nodes.filter { !existingIDs.contains($0.id) }
+                self.sshReport = SSHCheckReport(key: batchReport.key, nodes: mergedNodes + extraNodes)
+            } else {
+                self.sshReport = batchReport
+            }
+
+            let installed = batchReport.nodes.filter { $0.status == "INSTALLED" }.count
+            let alreadyOK = batchReport.nodes.filter { $0.status == "ALREADY_OK" }.count
+            let failed = batchReport.nodes.filter { $0.status == "FAILED" }.count
+
+            if failed == 0 {
+                let keyNote = batchReport.key.generated == true ? "（已自动生成本地 ed25519 密钥）" : ""
+                if installed > 0 && alreadyOK > 0 {
+                    sshSetupFeedback = "✅ 成功写入并验证 \(installed) 台节点，\(alreadyOK) 台原本已免密\(keyNote)"
+                } else if installed > 0 {
+                    sshSetupFeedback = "✅ 成功写入并验证 \(installed) 台节点免密通过\(keyNote)"
+                } else {
+                    sshSetupFeedback = "✅ 所选 \(alreadyOK) 台节点均已免密"
+                }
+                sshSetupError = nil
+            } else {
+                sshSetupError = "完成：成功 \(installed + alreadyOK) 台，失败 \(failed) 台（请核对失败节点的密码或跳板机配置）"
+            }
+
+            if installed > 0 {
+                Task {
+                    await self.refreshStatus()
+                }
+            }
+            return failed == 0
+        } catch {
+            sshSetupError = "解析写入结果失败: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     // MARK: - Service Runtime Log Viewer
 
     func openServiceLogs(for item: ServiceStatusItem) {
@@ -1449,7 +1649,12 @@ final class ReleaseManager: ObservableObject {
         }
     }
 
-    private func runCapture(cli: String, args: [String], workDir: String) async -> (exitCode: Int32, stdout: String, stderr: String) {
+    private func runCapture(
+        cli: String,
+        args: [String],
+        workDir: String,
+        stdinData: Data? = nil
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
         let env = baseEnvironment()
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1464,11 +1669,34 @@ final class ReleaseManager: ObservableObject {
                 proc.standardOutput = outPipe
                 proc.standardError = errPipe
 
+                var inPipe: Pipe?
+                if stdinData != nil {
+                    let p = Pipe()
+                    proc.standardInput = p
+                    inPipe = p
+                }
+
                 do {
                     try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    if let payload = stdinData, let p = inPipe {
+                        p.fileHandleForWriting.write(payload)
+                        try? p.fileHandleForWriting.close()
+                    }
+                    var outData = Data()
+                    var errData = Data()
+                    let group = DispatchGroup()
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
+                    }
                     proc.waitUntilExit()
+                    group.wait()
                     let stdout = String(data: outData, encoding: .utf8) ?? ""
                     let stderr = String(data: errData, encoding: .utf8) ?? ""
                     continuation.resume(returning: (proc.terminationStatus, stdout, stderr))
